@@ -1568,6 +1568,10 @@ fn occurrence_placements_with_failures(
                 .map(|(names, _)| names)
                 .or_else(|| legacy_occurrence_role(body).map(|role| vec![role.to_string()]))
                 .unwrap_or_default();
+            if std::env::var_os("CADMPEG_F3D_DUMP").is_some() {
+                let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+                eprintln!("XFAIL {hex}");
+            }
             failures.push(OccurrencePlacementFailure {
                 carrier_record_index: View::u64_le_at(body, 7),
                 link_names,
@@ -2189,9 +2193,109 @@ macro_rules! xref_some {
     };
 }
 
+/// Parse the placement generation whose path elements name the other document
+/// by an eight-byte key and carry their override block inline. Only the closing
+/// members keep the repeated-target layout, so they are read from the record
+/// end: identity flag and matrix, a zero word, the link role and the owner.
+fn document_reference_placement_details(body: &[u8]) -> Option<RepeatedTargetPlacementDetails> {
+    // The first path element: present, target, no inline type, cross-document,
+    // an eight-byte document key, a zero byte and the ASCII asset GUID.
+    let (_, after_tag) = lp_ascii_strict(body, 0, 3..=3)?;
+    let (_, at) = lp_ascii_strict(body, after_tag.checked_add(8)?, 0..=256)?;
+    let count = View::u32_le_at(body, at.checked_add(1)?)?;
+    let element = at.checked_add(5)?;
+    if body.get(at) != Some(&1)
+        || count == 0
+        || body.get(element) != Some(&1)
+        || body.get(element.checked_add(9)?) != Some(&1)
+        || body.get(element.checked_add(18)?) != Some(&0)
+        || !crate::bytes::is_guid_hyphenated(
+            lp_ascii_strict(body, element.checked_add(19)?, 36..=36)?.0,
+        )
+    {
+        return None;
+    }
+
+    // Only this generation lists the overridden properties in the record;
+    // the earlier legacy frames start alike and have no such list.
+    let listed = b"\x09\0\0\0Transform";
+    if !body.windows(listed.len()).any(|window| window == listed) {
+        return None;
+    }
+
+    let mut owner_at = body.len().checked_sub(11)?;
+    let (target, type_guid) = take_owned_reference(body, &mut owner_at)?.into_local()?;
+    if target == 0 || owner_at != body.len() {
+        return None;
+    }
+    // LP-UTF16 of 36 code units, then one zero byte.
+    let role_offset = body.len().checked_sub(11 + 1 + 76)?;
+    let (role, role_end) = lp_utf16_bounded(body, role_offset, 36..=36)?;
+    let zero_at = role_offset.checked_sub(4)?;
+    if !is_guid_relaxed(&role)
+        || body.get(role_end) != Some(&0)
+        || View::u32_le_at(body, zero_at)? != 0
+    {
+        return None;
+    }
+    // The repeated reference ends in its asset GUID and one zero byte before
+    // the identity flag.
+    let reference_ends_at = |flag: usize| {
+        let end = flag.checked_sub(1)?;
+        let (guid, next) = lp_ascii_strict(body, end.checked_sub(40)?, 36..=36)?;
+        Some(next == end && body.get(end) == Some(&0) && crate::bytes::is_guid_hyphenated(guid))
+    };
+    let matrix_at = zero_at.checked_sub(128)?;
+    let flag = matrix_at.checked_sub(1)?;
+    let transform = if body.get(flag) == Some(&0) && reference_ends_at(flag) == Some(true) {
+        Some((matrix_at, decode_rigid_matrix(body, matrix_at)?))
+    } else {
+        let flag = zero_at.checked_sub(1)?;
+        (body.get(flag) == Some(&1) && reference_ends_at(flag) == Some(true)).then_some(())?;
+        None
+    };
+    // The repeated reference must name the same target and document as the
+    // first path element.
+    let flag = if transform.is_some() {
+        flag
+    } else {
+        zero_at.checked_sub(1)?
+    };
+    let reference_len = 59_usize;
+    let repeated_at = flag.checked_sub(reference_len.checked_add(1)?)?;
+    if body.get(element..element.checked_add(reference_len)?)
+        != body.get(repeated_at..repeated_at.checked_add(reference_len)?)
+    {
+        return None;
+    }
+    // Metadata and occurrence GUIDs, a zero byte, then the repeated reference.
+    let occurrence_guid = (0..flag.checked_sub(154)?).rev().find_map(|start| {
+        let (metadata, next) = lp_utf16_bounded(body, start, 36..=36)?;
+        let (occurrence, end) = lp_utf16_bounded(body, next, 36..=36)?;
+        (is_guid_relaxed(&metadata)
+            && is_guid_relaxed(&occurrence)
+            && body.get(end..end.checked_add(2)?) == Some(&[0, 1][..]))
+        .then_some(occurrence)
+    })?;
+    Some(RepeatedTargetPlacementDetails {
+        occurrence_guid: occurrence_guid.try_into().ok()?,
+        carrier_record_index: View::u64_le_at(body, 7)?,
+        owner: XrefLocalOwner { target, type_guid },
+        link_names: vec![role.clone()],
+        role,
+        role_offset,
+        transform,
+    })
+}
+
 fn repeated_target_occurrence_placement_details(
     body: &[u8],
 ) -> Result<Option<RepeatedTargetPlacementDetails>, CodecError> {
+    if occurrence_target_path(body).is_none() {
+        if let Some(details) = document_reference_placement_details(body) {
+            return Ok(Some(details));
+        }
+    }
     use crate::layout::pathless_external_placement_prefix as pathless;
     let (mut link_names, path_target, mut at) =
         if let Some((names, target, at)) = occurrence_target_path(body) {
