@@ -48,3 +48,7 @@ cadmpeg-codec-step.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Take object-prelude placements that no component path proves.
+trust-object-poses = []

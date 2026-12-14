@@ -659,7 +659,9 @@ where
 }
 
 /// Drop every occurrence whose occurrence key another admitted frame of the
-/// stream also states. Keys compare without case.
+/// same owner also states. An occurrence GUID is unique only inside the
+/// component that owns it, so two owners may state the same one. Keys compare
+/// without case.
 fn drop_repeated_occurrence_keys<'s, F>(
     occurrences: &mut Vec<DesignComponentOccurrence>,
     out: &mut DroppedFrames<'_, F>,
@@ -668,9 +670,12 @@ where
     F: Fn(&DesignComponentOccurrence) -> Option<RecordFrame<'s>>,
 {
     let key = |occurrence: &DesignComponentOccurrence| {
-        occurrence.occurrence_guid.as_str().to_ascii_lowercase()
+        (
+            occurrence.owner_entity,
+            occurrence.occurrence_guid.as_str().to_ascii_lowercase(),
+        )
     };
-    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut counts = std::collections::BTreeMap::<(u64, String), usize>::new();
     for occurrence in occurrences.iter() {
         *counts.entry(key(occurrence)).or_default() += 1;
     }
@@ -679,7 +684,7 @@ where
     });
     out.give_up(&dropped, Cause::Undecoded, |ids| {
         format!(
-            "{} local component-occurrence frame(s) state an occurrence key that another frame of their Design stream also states, so none of them is an occurrence: {ids}.",
+            "{} local component-occurrence frame(s) state an occurrence key that another frame of their owner also states, so none of them is an occurrence: {ids}.",
             dropped.len(),
         )
     })

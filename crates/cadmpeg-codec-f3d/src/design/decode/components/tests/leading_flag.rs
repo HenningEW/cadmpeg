@@ -399,6 +399,31 @@ fn an_occurrence_with_a_registered_and_an_unregistered_frame_takes_the_registere
 }
 
 #[test]
+fn owners_may_state_the_same_occurrence_guid() {
+    let mut first = frame(false);
+    header(&mut first, b"256", 253);
+    let mut other_owner = frame(false);
+    header(&mut other_owner, b"257", 254);
+    // The owner entity follows the body, the component reference and the tail.
+    let owner_at = 51 + 180 + 10;
+    other_owner[owner_at..owner_at + 8].copy_from_slice(&7_u64.to_le_bytes());
+    let (bytes, second) = two_frames(first, &other_owner);
+    let meta = registered(&[
+        (super::super::OCCURRENCE_PLACEMENT_TYPE_GUID, 253, 0),
+        (super::super::OCCURRENCE_PLACEMENT_TYPE_GUID, 254, second),
+    ]);
+    let (occurrences, losses, _) = discover(&bytes, &meta);
+    assert_eq!(
+        occurrences
+            .iter()
+            .map(|occurrence| occurrence.owner_entity)
+            .collect::<Vec<_>>(),
+        [6, 7]
+    );
+    assert!(codes(&losses).is_empty());
+}
+
+#[test]
 fn a_leading_flag_frame_is_read_only_at_a_primary_record_start() {
     let mut later = frame(false);
     header(&mut later, b"256", 253);

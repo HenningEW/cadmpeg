@@ -305,6 +305,20 @@ pub(crate) fn stream_component_occurrence_id(
     )
 }
 
+/// Neutral occurrence whose native key several owners of one Design stream
+/// state.
+pub(crate) fn owner_component_occurrence_id(
+    base: &cadmpeg_ir::ids::OccurrenceId,
+    owner: u64,
+) -> cadmpeg_ir::ids::OccurrenceId {
+    cadmpeg_ir::ids::OccurrenceId::compose(
+        &cadmpeg_ir::identity_namespace!("f3d", "model", "occurrence"),
+        cadmpeg_ir::ids::Identity::from(base.clone())
+            .key()
+            .colon(cadmpeg_ir::identity_key!("owner").with_hex_bytes(&owner.to_be_bytes())),
+    )
+}
+
 /// Neutral root occurrence for a context shared by several Design streams.
 pub(crate) fn stream_root_occurrence_id(
     stream: &str,

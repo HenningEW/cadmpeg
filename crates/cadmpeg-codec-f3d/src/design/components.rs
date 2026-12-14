@@ -383,7 +383,6 @@ fn agreed_fallback_bodies(
 /// Reason a local occurrence carrier stays unplaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Unplaced {
-    RepeatedGuid,
     NoRootComponent,
     OwnerUnbound,
     OwnerCycle,
@@ -399,7 +398,6 @@ impl Unplaced {
     fn reason(self) -> &'static str {
         match self {
             Self::ObjectPoseUnresolved => "the object-prelude placement has no independent component-path proof of its body frame",
-            Self::RepeatedGuid => "the occurrence GUID repeats in its Design stream",
             Self::NoRootComponent => {
                 "the Design stream has no unique root instance bound to a component naming space"
             }
@@ -746,6 +744,26 @@ impl<'a> Projector<'a> {
         }
     }
 
+    /// The identity of the occurrence a carrier states. Where several owners
+    /// state one GUID the owner tells them apart.
+    fn carrier_id(&self, carrier: &DesignComponentOccurrence) -> OccurrenceId {
+        let stream = crate::ids::native_stream(&carrier.id).unwrap_or_default();
+        let base = self.occurrence_id(stream, &carrier.occurrence_guid);
+        if self.guid_is_shared(stream, carrier.occurrence_guid.as_str()) {
+            crate::ids::owner_component_occurrence_id(&base, carrier.owner_entity)
+        } else {
+            base
+        }
+    }
+
+    fn guid_is_shared(&self, stream: &str, guid: &str) -> bool {
+        matches!(
+            self.native_by_guid
+                .get(&(stream.to_owned(), guid.to_ascii_lowercase())),
+            Some(None)
+        )
+    }
+
     fn root_occurrence_id(&self, stream: &str, root: &ComponentDefinition) -> OccurrenceId {
         let repeated = self
             .sources
@@ -810,11 +828,11 @@ impl<'a> Projector<'a> {
         occurrence_guid: &impl crate::records::mesh::OccurrenceIdentity,
         transform: impl Into<[[f64; 4]; 4]>,
     ) -> Result<(), cadmpeg_core::CodecError> {
-        let occurrence_id = self.occurrence_id(stream, occurrence_guid);
-        if self.occurrences.contains_key(occurrence_id.as_str()) {
+        // A GUID that several carriers state names none of them.
+        if self.guid_is_shared(stream, occurrence_guid.identity_text()) {
             return Ok(());
         }
-        let transform = neutral_transform(transform)?;
+        let occurrence_id = self.occurrence_id(stream, occurrence_guid);
         let carrier = self
             .native_by_guid
             .get(&(
@@ -823,6 +841,21 @@ impl<'a> Projector<'a> {
             ))
             .copied()
             .flatten();
+        self.insert_occurrence(stream, occurrence_id, carrier, component, transform)
+    }
+
+    fn insert_occurrence(
+        &mut self,
+        stream: &str,
+        occurrence_id: OccurrenceId,
+        carrier: Option<&'a DesignComponentOccurrence>,
+        component: ComponentIdentity<'_>,
+        transform: impl Into<[[f64; 4]; 4]>,
+    ) -> Result<(), cadmpeg_core::CodecError> {
+        if self.occurrences.contains_key(occurrence_id.as_str()) {
+            return Ok(());
+        }
+        let transform = neutral_transform(transform)?;
         let definition = match carrier.and_then(|carrier| {
             self.carrier_definition(carrier)
                 .map(|(stream, root)| (stream, carrier.component_record_index, root))
@@ -940,27 +973,11 @@ impl<'a> Projector<'a> {
             {
                 continue;
             }
-            let occurrence_id = self.occurrence_id(
-                crate::ids::native_stream(&carrier.id).unwrap_or_default(),
-                &carrier.occurrence_guid,
-            );
+            let occurrence_id = self.carrier_id(carrier);
             if self.occurrences.contains_key(occurrence_id.as_str()) {
                 continue;
             }
-            let unplaced = if self
-                .native_by_guid
-                .get(&(
-                    crate::ids::native_stream(&carrier.id)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    carrier.occurrence_guid.as_str().to_ascii_lowercase(),
-                ))
-                .copied()
-                .flatten()
-                .is_none()
-            {
-                Some(Unplaced::RepeatedGuid)
-            } else {
+            let unplaced = {
                 match self.stream_components(carrier).and_then(|(_, components)| {
                     components
                         .root_component
@@ -990,10 +1007,11 @@ impl<'a> Projector<'a> {
                     .transform()
                     .map_or(IDENTITY, |frame| frame.value.into()),
             };
-            self.place(
+            self.insert_occurrence(
                 crate::ids::native_stream(&carrier.id).unwrap_or_default(),
+                occurrence_id.clone(),
+                Some(carrier),
                 ComponentIdentity::CarrierGuid(&carrier.component_guid),
-                &carrier.occurrence_guid,
                 transform,
             )?;
             if carrier.current_pose.is_some() {
@@ -1057,10 +1075,7 @@ impl<'a> Projector<'a> {
                         .is_some_and(|root| root.root_entity != carrier.owner_entity)
                 });
             if nested {
-                let id = self.occurrence_id(
-                    crate::ids::native_stream(&carrier.id).unwrap_or_default(),
-                    &carrier.occurrence_guid,
-                );
+                let id = self.carrier_id(carrier);
                 if let Some((occurrence, _)) = self.occurrences.remove(id.as_str()) {
                     operation_placements.insert(
                         carrier.id.as_str(),
@@ -1089,13 +1104,7 @@ impl<'a> Projector<'a> {
                     crate::ids::native_stream(&carrier.id) == Some(stream.as_str())
                 })
             {
-                let key = (
-                    stream.clone(),
-                    carrier.occurrence_guid.as_str().to_ascii_lowercase(),
-                );
-                let rejection = if self.native_by_guid.get(&key).copied().flatten().is_none() {
-                    Some(Unplaced::RepeatedGuid)
-                } else if owners.get(&carrier.owner_entity) != Some(&true) {
+                let rejection = if owners.get(&carrier.owner_entity) != Some(&true) {
                     Some(Unplaced::OwnerUnbound)
                 } else {
                     None
@@ -1104,13 +1113,7 @@ impl<'a> Projector<'a> {
                     if self.rejected.insert(carrier.id.as_str()) {
                         *self.unplaced.entry(reason).or_default() += 1;
                     }
-                    self.occurrences.remove(
-                        self.occurrence_id(
-                            crate::ids::native_stream(&carrier.id).unwrap_or_default(),
-                            &carrier.occurrence_guid,
-                        )
-                        .as_str(),
-                    );
+                    self.occurrences.remove(self.carrier_id(carrier).as_str());
                     continue;
                 }
                 children
@@ -1151,13 +1154,7 @@ impl<'a> Projector<'a> {
                 .flatten()
                 .filter(|carrier| cyclic.contains(carrier.id.as_str()))
             {
-                self.occurrences.remove(
-                    self.occurrence_id(
-                        crate::ids::native_stream(&carrier.id).unwrap_or_default(),
-                        &carrier.occurrence_guid,
-                    )
-                    .as_str(),
-                );
+                self.occurrences.remove(self.carrier_id(carrier).as_str());
             }
             let root_id = self.root_occurrence_id(stream, root);
             let mut stack = Vec::new();
@@ -1180,10 +1177,7 @@ impl<'a> Projector<'a> {
                         }
                         continue;
                     };
-                    let native_id = self.occurrence_id(
-                        crate::ids::native_stream(&carrier.id).unwrap_or_default(),
-                        &carrier.occurrence_guid,
-                    );
+                    let native_id = self.carrier_id(carrier);
                     let nested = entity != root.root_entity;
                     if !nested && !self.occurrences.contains_key(native_id.as_str()) {
                         continue;
@@ -1246,10 +1240,7 @@ impl<'a> Projector<'a> {
                 if carrier.owner_entity == root.root_entity {
                     continue;
                 }
-                let native_id = self.occurrence_id(
-                    crate::ids::native_stream(&carrier.id).unwrap_or_default(),
-                    &carrier.occurrence_guid,
-                );
+                let native_id = self.carrier_id(carrier);
                 self.occurrences.remove(native_id.as_str());
                 if !reached.contains(carrier.id.as_str())
                     && !cyclic.contains(carrier.id.as_str())
@@ -1638,6 +1629,12 @@ impl<'a> Projector<'a> {
 
     /// Keep object snapshots with unresolved body frames in their stored frame.
     fn reject_unproven_object_poses(&mut self) {
+        // Opt-in: take the stored pose where nothing else proves the body
+        // frame. Without it every part of such an assembly stays in its
+        // definition frame.
+        if cfg!(feature = "trust-object-poses") {
+            return;
+        }
         let unnamed = |key: &String, carrier: &DesignComponentOccurrence| {
             carrier.needs_object_pose_proof()
                 && carrier.transform().is_some()
