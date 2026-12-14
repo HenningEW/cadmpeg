@@ -234,3 +234,60 @@ fn compact_legacy_target_binds_its_current_world_pose() {
         assert_eq!(selected.transform.unwrap().rows(), current);
     }
 }
+
+/// A placement whose first path element names the document by an eight-byte
+/// key and repeats that element before the identity flag.
+fn keyed_document_carrier(role: &str, ordinal: u32, transform: Option<[[f64; 4]; 4]>) -> Vec<u8> {
+    let element = || {
+        let mut reference = vec![1];
+        reference.extend_from_slice(&3_u64.to_le_bytes());
+        reference.push(1);
+        reference.extend_from_slice(&0x1122_3344_5566_7788_u64.to_le_bytes());
+        reference.push(0);
+        lp_ascii(&mut reference, "0AAAAAAA-1111-2222-3333-444444444444");
+        reference
+    };
+    let mut bytes = Vec::new();
+    lp_ascii(&mut bytes, "380");
+    bytes.extend_from_slice(&10_u64.to_le_bytes());
+    lp_ascii(&mut bytes, "");
+    bytes.push(1);
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend(element());
+    bytes.push(0);
+    bytes.extend_from_slice(&ordinal.to_le_bytes());
+    lp_utf16(&mut bytes, "11111111-2222-3333-4444-555555555555");
+    lp_utf16(&mut bytes, "66666666-7777-8888-9999-aaaaaaaaaaaa");
+    bytes.extend_from_slice(&[0, 1]);
+    bytes.extend(element());
+    bytes.push(0);
+    bytes.push(u8::from(transform.is_none()));
+    if let Some(matrix) = transform {
+        for value in matrix.into_iter().flatten() {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    lp_utf16(&mut bytes, role);
+    bytes.push(0);
+    bytes.extend(local_reference(7));
+    bytes
+}
+
+#[test]
+fn keyed_document_placements_read_the_matrix_before_the_role() {
+    let role = "aaaabbbb-cccc-dddd-eeee-ffff00001111";
+    let mut matrix = cadmpeg_ir::transform::Transform::identity().rows();
+    matrix[1][3] = 14.5;
+    for transform in [Some(matrix), None] {
+        let frame = keyed_document_carrier(role, 1, transform);
+        let details = super::super::document_reference_placement_details(&frame).unwrap();
+        assert_eq!(details.role, role);
+        assert_eq!(details.transform.map(|(_, rows)| rows), transform);
+        for end in 0..frame.len() {
+            assert!(super::super::document_reference_placement_details(&frame[..end]).is_none());
+        }
+    }
+    let unnumbered = keyed_document_carrier(role, 0, None);
+    assert!(super::super::document_reference_placement_details(&unnumbered).is_none());
+}

@@ -1568,10 +1568,6 @@ fn occurrence_placements_with_failures(
                 .map(|(names, _)| names)
                 .or_else(|| legacy_occurrence_role(body).map(|role| vec![role.to_string()]))
                 .unwrap_or_default();
-            if std::env::var_os("CADMPEG_F3D_DUMP").is_some() {
-                let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
-                eprintln!("XFAIL {hex}");
-            }
             failures.push(OccurrencePlacementFailure {
                 carrier_record_index: View::u64_le_at(body, 7),
                 link_names,
@@ -2216,13 +2212,6 @@ fn document_reference_placement_details(body: &[u8]) -> Option<RepeatedTargetPla
         return None;
     }
 
-    // Only this generation lists the overridden properties in the record;
-    // the earlier legacy frames start alike and have no such list.
-    let listed = b"\x09\0\0\0Transform";
-    if !body.windows(listed.len()).any(|window| window == listed) {
-        return None;
-    }
-
     let mut owner_at = body.len().checked_sub(11)?;
     let (target, type_guid) = take_owned_reference(body, &mut owner_at)?.into_local()?;
     if target == 0 || owner_at != body.len() {
@@ -2270,6 +2259,8 @@ fn document_reference_placement_details(body: &[u8]) -> Option<RepeatedTargetPla
     }
     // Metadata and occurrence GUIDs, a zero byte, then the repeated reference.
     let occurrence_guid = (0..flag.checked_sub(154)?).rev().find_map(|start| {
+        // A nonzero ordinal precedes the metadata GUID.
+        (View::u32_le_at(body, start.checked_sub(4)?)? != 0).then_some(())?;
         let (metadata, next) = lp_utf16_bounded(body, start, 36..=36)?;
         let (occurrence, end) = lp_utf16_bounded(body, next, 36..=36)?;
         (is_guid_relaxed(&metadata)
